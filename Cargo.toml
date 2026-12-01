@@ -81,7 +81,7 @@ repository = "https://github.com/JamalLyons/convex-typegen"
 homepage = "https://ctg.jamallyons.com/"
 
 [workspace.dependencies]
-convex = "0.10.4"
+convex = "0.11.0"
 convex-typegen = { path = "." }
 convex-typegen-runtime = { path = "runtime" }
 dotenvy = "0.15.7"

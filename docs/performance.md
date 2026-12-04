@@ -378,3 +378,57 @@ counters, and with parallel parsing that contention inflated `parse_discovery` s
 about 2–4×. Uncounted Criterion samples match the standalone binary. The one-shot
 `STAGE_METRIC` lines still count every thread's allocations, so their `parse_discovery`
 wall time includes that contention; use the Criterion rows or `profile-pipeline` for timing.
+
+## CI regression guard (#65)
+
+The `bench-guard` job in [`.github/workflows/rust.yml`](../.github/workflows/rust.yml) runs
+[`scripts/bench-guard.sh`](../scripts/bench-guard.sh) on every pull request and on pushes to
+`master` and `dev`. It uses a GitHub-hosted `ubuntu-latest` runner and no external services.
+
+### What it measures
+
+1. Builds the release `profile-pipeline` binary at the base commit and at the head commit, in
+   separate Cargo target directories.
+2. Generates one `large` project (1,000 TypeScript files) with seed `630063`, using the head
+   checkout's generator. Both binaries read the same files.
+3. Runs each binary once to warm the file cache, then 15 times. The order alternates within each
+   pair (base→head, then head→base), so drift on the runner affects both sides equally.
+4. Compares median end-to-end wall time (`PIPELINE_WALL_NS`) and writes a table to the job summary.
+
+The base is the merge base with the target branch for a pull request, and the previous commit
+for a push. Base and head run in the same job on the same runner, so this is an A/B comparison.
+No stored timing baseline exists, so differences between runner machines do not matter.
+
+### Threshold and outcome
+
+The job **fails** when the head median is more than **15%** slower than the base median. It is a
+required signal rather than a comment, so a regression cannot merge unnoticed. Local runs on the
+reference machine have median changes within ±3% for identical code. A 25 ms artificial delay
+injected into lowering (about +20% on this tier) failed the guard at +29%. An unchanged branch passed.
+
+Shared runners are noisier than a local machine. If the guard flags a change that should not
+affect performance, rerun the job first. A repeat failure is a real signal. Tune with
+environment variables on the step:
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `BENCH_GUARD_TIER` | `large` | Project size tier |
+| `BENCH_GUARD_SEED` | `630063` | Project seed |
+| `BENCH_GUARD_SAMPLES` | `15` | Runs per binary |
+| `BENCH_GUARD_THRESHOLD_PERCENT` | `15` | Allowed median slowdown |
+| `BENCH_GUARD_TIMEOUT_SECONDS` | `120` | Limit for one run |
+
+Run it locally against any commit:
+
+```sh
+scripts/bench-guard.sh origin/master
+```
+
+### Updating the baseline
+
+No baseline file exists to update. The base is always rebuilt from the base commit, so merging a
+change makes it the next baseline automatically. When a pull request makes the pipeline slower
+on purpose (for example, a correctness fix), state the measured change in the PR description.
+A maintainer can merge it despite the failed check, or raise `BENCH_GUARD_THRESHOLD_PERCENT`
+in that PR with a reason. Bring the threshold back down in a later PR.
+Change the tier or seed only in a dedicated PR, and record the reason here.

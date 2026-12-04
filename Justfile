@@ -99,6 +99,10 @@ gen-project TIER SEED="":
 bench *ARGS:
     cargo bench --locked -p convex-typegen-bench --bench pipeline -- {{ ARGS }}
 
+# Compare end-to-end wall time against BASE the way CI does (see docs/performance.md).
+bench-guard BASE="origin/master":
+    bash scripts/bench-guard.sh {{ quote(BASE) }}
+
 # Remove merged worktrees and stale build output (never main/current).
 clean-worktrees *ARGS:
     bash scripts/clean-worktrees.sh {{ ARGS }}
@@ -109,4 +113,4 @@ clean-worktrees-dry *ARGS:
 
 # Check the cleanup script when ShellCheck is installed.
 lint-scripts:
-    @if command -v shellcheck >/dev/null 2>&1; then shellcheck scripts/clean-worktrees.sh; else echo "shellcheck not installed; skipping shell lint"; fi
+    @if command -v shellcheck >/dev/null 2>&1; then shellcheck scripts/clean-worktrees.sh scripts/bench-guard.sh; else echo "shellcheck not installed; skipping shell lint"; fi

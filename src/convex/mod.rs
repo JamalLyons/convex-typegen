@@ -54,6 +54,12 @@ pub(crate) fn create_function_asts(paths: Vec<PathBuf>) -> Result<BTreeMap<Strin
 {
     let mut function_asts = BTreeMap::new();
     let mut pending = paths;
+    // If worker threads cannot start, parse on the calling thread instead.
+    let pool = rayon::ThreadPoolBuilder::new()
+        .stack_size(PARSE_STACK_BYTES)
+        .thread_name(|index| format!("convex-typegen-parse-{index}"))
+        .build()
+        .ok();
     // Parse breadth-first in waves: every file in a wave is independent, so Oxc parsing and ESTree
     // conversion run in parallel. Results merge into the ordered map, so output stays deterministic.
     while !pending.is_empty() {
@@ -73,15 +79,16 @@ pub(crate) fn create_function_asts(paths: Vec<PathBuf>) -> Result<BTreeMap<Strin
                 wave.entry(key).or_insert(canonical);
             }
         }
-        let parsed: Vec<Result<_, ConvexTypeGeneratorError>> = wave
-            .into_par_iter()
-            .map(|(key, canonical)| {
-                let mut ast = generate_javascript_ast(&canonical)?;
-                prune_function_bodies(&mut ast);
-                let imports = relative_imports(&canonical, &ast);
-                Ok((key, ast, imports))
-            })
-            .collect();
+        let parse = |(key, canonical): (String, PathBuf)| {
+            let mut ast = generate_javascript_ast(&canonical)?;
+            prune_function_bodies(&mut ast);
+            let imports = relative_imports(&canonical, &ast);
+            Ok((key, ast, imports))
+        };
+        let parsed: Vec<Result<_, ConvexTypeGeneratorError>> = match &pool {
+            Some(pool) => pool.install(|| wave.into_par_iter().map(parse).collect()),
+            None => wave.into_iter().map(parse).collect(),
+        };
         // Report the first failure in path order regardless of thread scheduling.
         for result in parsed {
             let (key, ast, imports) = result?;
@@ -92,6 +99,13 @@ pub(crate) fn create_function_asts(paths: Vec<PathBuf>) -> Result<BTreeMap<Strin
 
     Ok(function_asts)
 }
+
+/// Stack size for parse workers, matching a typical main thread.
+///
+/// Oxc parsing and ESTree (de)serialization recurse with nesting depth. Rayon's default 2 MiB
+/// worker stacks overflow (aborting the process) on deeply nested sources that the main thread
+/// rejects with an ordinary error, so the workers get the main thread's budget instead.
+const PARSE_STACK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Drop the bodies of function expressions and declarations.
 ///
@@ -217,6 +231,30 @@ mod create_function_asts_tests
         assert_eq!(m.len(), 1);
         let (_k, v) = m.iter().next().unwrap();
         assert!(v["body"].as_array().is_some());
+    }
+
+    #[test]
+    fn deep_nesting_in_parallel_parse_is_an_error_not_a_stack_overflow()
+    {
+        let tmp = tempdir().unwrap();
+        let deep = tmp.path().join("deep.ts");
+        let depth = 3_000;
+        fs::write(
+            &deep,
+            format!("export const d = {}1{};\n", "(".repeat(depth), ")".repeat(depth)),
+        )
+        .unwrap();
+        let other = tmp.path().join("other.ts");
+        fs::write(&other, "export const n = 1;\n").unwrap();
+        // Two files in one wave puts at least one parse on a worker thread.
+        let result = create_function_asts(vec![deep, other]);
+        assert!(
+            matches!(
+                result,
+                Ok(_) | Err(crate::error::ConvexTypeGeneratorError::SerializationFailed(_))
+            ),
+            "{result:?}"
+        );
     }
 
     #[test]

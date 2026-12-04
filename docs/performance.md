@@ -310,12 +310,13 @@ Wall time and peak RSS come from the unprofiled `profile-pipeline` binary
 
 | Change | Tier | Before | After |
 | --- | --- | ---: | ---: |
-| Lazy provenance lookup (#90) | 1,000 files | 55.84 s | 0.25 s |
+| Lazy provenance lookup (#90) | 1,000 files | 55.84 s (51.47 s on a repeat) | 0.25 s |
 | Lazy provenance lookup (#90) | 10,240 files | did not finish (> 10 min, #64) | 2.27 s |
 | Parallel parse waves (`rayon`) | 1,000 files | 0.25 s | 0.18 s |
 | Parallel parse waves (`rayon`) | 10,240 files | 2.27 s | 1.86 s |
 | Cached import canonicalization | 10,240 files | 1.86 s | 1.21 s |
-| Prune function bodies (#91) | 10,240 files, peak RSS | 1,486 MB | 1,389 MB |
+| Cached import canonicalization and pruning | 1,000 files | 0.18 s | 0.13 s |
+| Prune function bodies (#91) | 10,240 files, peak RSS | 1,486 MB | 1,390 MB |
 | Prune function bodies (#91) | 10,240 files, wall | 1.21 s | 1.27 s (within run-to-run spread) |
 
 End to end, from the base revision to this pass:
@@ -323,7 +324,7 @@ End to end, from the base revision to this pass:
 | TS files | Wall before | Wall after | Peak RSS before | Peak RSS after |
 | ---: | ---: | ---: | ---: | ---: |
 | 100 | 0.49 s | 0.019 s | 24.4 MB | 20.6 MB |
-| 1,000 | 51.5–55.8 s | 0.13 s | 195.9 MB | 141.6 MB |
+| 1,000 | 51.5–55.8 s (two runs) | 0.13 s | 195.9 MB | 141.6 MB |
 | 10,240 | did not finish | 1.27 s | — | 1,390 MB |
 
 The #64 target was to bring the 10,240-file run below the 64.5 s observed for 1,000 files.
@@ -338,8 +339,14 @@ It now completes in 1.27 s.
    are unchanged; `imported_validator_errors_name_the_imported_file` pins the imported-file
    attribution.
 2. **Parallel parsing.** `create_function_asts` parses breadth-first waves of independent files
-   with `rayon`, then merges results into the ordered map. Output order and the reported error (the
-   first failing path in sorted order within a wave) are deterministic.
+   with `rayon`, then merges results into the ordered map, so output is deterministic. Workers get
+   an 8 MiB stack, so deeply nested sources still fail with an error instead of overflowing a
+   default 2 MiB worker stack. The pipeline falls back to sequential parsing if the pool cannot
+   start. When a project has **more than one** failing file, the reported error can differ from
+   earlier releases. Path errors (missing file, non-UTF-8 name) for a wave are checked before any
+   parse error in that wave. Parse errors are reported in path order within a wave, and a wave is
+   finished before the files it imports are parsed. A project with a single failure reports the
+   same error as before.
 3. **Cached `canonicalize` for imports.** Every module re-resolved shared relative imports with a
    `realpath` call per candidate. A per-run cache removes the repeated system calls, which took
    about 0.5 s of main-thread time on the huge tier.

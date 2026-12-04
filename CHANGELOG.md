@@ -10,8 +10,9 @@ All notable changes to this project will be documented in this file.
   1,000 TypeScript files now take 0.13 s instead of about 55 s, and 10,240 files finish in 1.3 s
   (they previously ran for more than 10 minutes without finishing). Validator provenance is looked
   up only when reporting an error, files are parsed in parallel, import canonicalization is cached,
-  and function bodies the generator never reads are dropped after parsing. Generated output and
-  diagnostics are unchanged. Numbers are in [docs/performance.md](docs/performance.md). (#66, #90)
+  and function bodies the generator never reads are dropped after parsing. Generated output is
+  unchanged, and so is the error for a project with one failing file. When several files fail,
+  the reported error may now be a different one of them. Numbers are in [docs/performance.md](docs/performance.md). (#66, #90)
 
 ## [1.1.0] - 2026-11-08
 

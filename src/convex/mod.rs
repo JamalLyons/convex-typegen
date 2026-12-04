@@ -17,6 +17,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
+use rayon::prelude::*;
 use serde_json::Value as JsonValue;
 
 use crate::convex::lexer::generate_javascript_ast;
@@ -53,54 +54,97 @@ pub(crate) fn create_function_asts(paths: Vec<PathBuf>) -> Result<BTreeMap<Strin
 {
     let mut function_asts = BTreeMap::new();
     let mut pending = paths;
-    while let Some(path) = pending.pop() {
-        let canonical = path.canonicalize().map_err(|error| ConvexTypeGeneratorError::Io {
-            file: path.clone(),
-            error,
-        })?;
-
-        let key = canonical.to_string_lossy().to_string();
-        canonical
-            .file_name()
-            .ok_or_else(|| ConvexTypeGeneratorError::InvalidPath(key.clone()))?
-            .to_str()
-            .ok_or_else(|| ConvexTypeGeneratorError::InvalidUnicode(key.clone()))?;
-
-        if function_asts.contains_key(&key) {
-            continue;
-        }
-        let function_ast = generate_javascript_ast(&canonical)?;
-        for declaration in function_ast["body"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|node| node["type"] == "ImportDeclaration")
-        {
-            let Some(specifier) = declaration["source"]["value"].as_str().filter(|value| value.starts_with('.')) else {
-                continue;
-            };
-            let base = canonical.parent().unwrap_or(Path::new(".")).join(specifier);
-            let mut candidates = vec![base.clone()];
-            if base.extension().is_none() {
-                candidates.extend([
-                    base.with_extension("ts"),
-                    base.with_extension("tsx"),
-                    base.with_extension("js"),
-                    base.with_extension("jsx"),
-                    base.join("index.ts"),
-                ]);
-            }
-            for candidate in candidates {
-                if candidate.is_file() {
-                    pending.push(candidate);
-                    break;
-                }
+    // Parse breadth-first in waves: every file in a wave is independent, so Oxc parsing and ESTree
+    // conversion run in parallel. Results merge into the ordered map, so output stays deterministic.
+    while !pending.is_empty() {
+        let mut wave = BTreeMap::new();
+        for path in pending.drain(..) {
+            let canonical = path.canonicalize().map_err(|error| ConvexTypeGeneratorError::Io {
+                file: path.clone(),
+                error,
+            })?;
+            let key = canonical.to_string_lossy().to_string();
+            canonical
+                .file_name()
+                .ok_or_else(|| ConvexTypeGeneratorError::InvalidPath(key.clone()))?
+                .to_str()
+                .ok_or_else(|| ConvexTypeGeneratorError::InvalidUnicode(key.clone()))?;
+            if !function_asts.contains_key(&key) {
+                wave.entry(key).or_insert(canonical);
             }
         }
-        function_asts.insert(key, function_ast);
+        let parsed: Vec<Result<_, ConvexTypeGeneratorError>> = wave
+            .into_par_iter()
+            .map(|(key, canonical)| {
+                let mut ast = generate_javascript_ast(&canonical)?;
+                prune_function_bodies(&mut ast);
+                let imports = relative_imports(&canonical, &ast);
+                Ok((key, ast, imports))
+            })
+            .collect();
+        // Report the first failure in path order regardless of thread scheduling.
+        for result in parsed {
+            let (key, ast, imports) = result?;
+            pending.extend(imports);
+            function_asts.insert(key, ast);
+        }
     }
 
     Ok(function_asts)
+}
+
+/// Drop the bodies of function expressions and declarations.
+///
+/// Lowering reads only module-level bindings and validator call arguments, never statements
+/// inside a function (for example a `handler`). Dropping those subtrees right after parsing
+/// keeps them out of the ASTs retained for the whole project (#91).
+fn prune_function_bodies(node: &mut JsonValue)
+{
+    match node {
+        JsonValue::Array(values) => values.iter_mut().for_each(prune_function_bodies),
+        JsonValue::Object(values) => {
+            if matches!(
+                values.get("type").and_then(JsonValue::as_str),
+                Some("ArrowFunctionExpression" | "FunctionExpression" | "FunctionDeclaration")
+            ) && let Some(body) = values.get_mut("body")
+            {
+                *body = JsonValue::Null;
+            }
+            values.values_mut().for_each(prune_function_bodies);
+        }
+        _ => {}
+    }
+}
+
+/// Existing files named by the module's relative `import` declarations.
+fn relative_imports(canonical: &Path, ast: &JsonValue) -> Vec<PathBuf>
+{
+    let mut imports = Vec::new();
+    for declaration in ast["body"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|node| node["type"] == "ImportDeclaration")
+    {
+        let Some(specifier) = declaration["source"]["value"].as_str().filter(|value| value.starts_with('.')) else {
+            continue;
+        };
+        let base = canonical.parent().unwrap_or(Path::new(".")).join(specifier);
+        let mut candidates = vec![base.clone()];
+        if base.extension().is_none() {
+            candidates.extend([
+                base.with_extension("ts"),
+                base.with_extension("tsx"),
+                base.with_extension("js"),
+                base.with_extension("jsx"),
+                base.join("index.ts"),
+            ]);
+        }
+        if let Some(found) = candidates.into_iter().find(|candidate| candidate.is_file()) {
+            imports.push(found);
+        }
+    }
+    imports
 }
 
 #[cfg(test)]

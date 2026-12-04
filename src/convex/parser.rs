@@ -13,8 +13,9 @@
 //! Looks for `export const name = query({ args: { ... } })` (also `mutation` / `action`). Argument
 //! shapes reuse the same recursive extractor as schema columns so validator composition stays
 //! consistent.
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 
 use serde_json::Value as JsonValue;
 
@@ -180,7 +181,7 @@ struct ValidatorSource<'a>
 {
     file: &'a str,
     bindings: BTreeMap<&'a str, (&'a JsonValue, bool)>,
-    node_files: BTreeMap<usize, &'a str>,
+    modules: Option<&'a BTreeMap<String, JsonValue>>,
 }
 
 type StaticProperty<'a> = Result<(&'a str, &'a JsonValue), ConvexTypeGeneratorError>;
@@ -189,10 +190,16 @@ impl<'a> ValidatorSource<'a>
 {
     fn new(file: &'a str, body: &'a [JsonValue], modules: Option<&'a BTreeMap<String, JsonValue>>) -> Self
     {
-        let mut node_files = BTreeMap::new();
-        for node in body {
-            index_node_files(node, file, &mut node_files);
-        }
+        Self::with_cache(file, body, modules, &CanonicalCache::default())
+    }
+
+    fn with_cache(
+        file: &'a str,
+        body: &'a [JsonValue],
+        modules: Option<&'a BTreeMap<String, JsonValue>>,
+        cache: &CanonicalCache,
+    ) -> Self
+    {
         let mut bindings: BTreeMap<&'a str, (&'a JsonValue, bool)> = body
             .iter()
             .map(|node| {
@@ -213,9 +220,6 @@ impl<'a> ValidatorSource<'a>
             })
             .collect();
         if let Some(modules) = modules {
-            for (module_path, ast) in modules {
-                index_node_files(ast, module_path, &mut node_files);
-            }
             for node in body.iter().filter(|node| node["type"] == "ImportDeclaration") {
                 let Some(specifier) = node["source"]["value"].as_str() else {
                     continue;
@@ -223,7 +227,7 @@ impl<'a> ValidatorSource<'a>
                 if !specifier.starts_with('.') {
                     continue;
                 }
-                let Some(imported_module) = resolve_import_path(file, specifier, modules) else {
+                let Some(imported_module) = resolve_import_path(file, specifier, modules, cache) else {
                     continue;
                 };
                 let Some(module_body) = modules[imported_module]["body"].as_array() else {
@@ -267,20 +271,24 @@ impl<'a> ValidatorSource<'a>
                 }
             }
         }
-        Self {
-            file,
-            bindings,
-            node_files,
+        Self { file, bindings, modules }
+    }
+
+    /// The source file that owns `node`, for diagnostics.
+    ///
+    /// Ownership is resolved only when an error is built. Indexing every loaded AST eagerly for
+    /// each module made lowering quadratic in project size (#90).
+    fn node_file(&self, node: &JsonValue) -> &'a str
+    {
+        if let Some((module_path, _)) = self.modules.into_iter().flatten().find(|(_, ast)| contains_node(ast, node)) {
+            return module_path;
         }
+        self.file
     }
 
     fn error(&self, node: &JsonValue, validator: &str, details: impl std::fmt::Display) -> ConvexTypeGeneratorError
     {
-        let source_file = self
-            .node_files
-            .get(&(node as *const JsonValue as usize))
-            .copied()
-            .unwrap_or(self.file);
+        let source_file = self.node_file(node);
         let location = provenance(source_file, node).span.map_or_else(
             || source_file.to_string(),
             |span| format!("{} bytes {}..{}", source_file, span.start, span.end),
@@ -417,25 +425,29 @@ impl<'a> ValidatorSource<'a>
     }
 }
 
-fn index_node_files<'a>(node: &'a JsonValue, file: &'a str, output: &mut BTreeMap<usize, &'a str>)
+/// Whether `target` is `root` or one of its descendants, compared by address.
+fn contains_node(root: &JsonValue, target: &JsonValue) -> bool
 {
-    output.insert(node as *const JsonValue as usize, file);
-    match node {
-        JsonValue::Array(values) => {
-            for value in values {
-                index_node_files(value, file, output);
-            }
+    std::ptr::eq(root, target)
+        || match root {
+            JsonValue::Array(values) => values.iter().any(|value| contains_node(value, target)),
+            JsonValue::Object(values) => values.values().any(|value| contains_node(value, target)),
+            _ => false,
         }
-        JsonValue::Object(values) => {
-            for value in values.values() {
-                index_node_files(value, file, output);
-            }
-        }
-        _ => {}
-    }
 }
 
-fn resolve_import_path<'a>(importer: &str, specifier: &str, modules: &'a BTreeMap<String, JsonValue>) -> Option<&'a String>
+/// Memoized `canonicalize` results for import candidates, shared across modules.
+///
+/// Every module re-resolves the same shared imports; without the cache each lookup is a
+/// `realpath` system call (#66).
+type CanonicalCache = RefCell<HashMap<PathBuf, Option<String>>>;
+
+fn resolve_import_path<'a>(
+    importer: &str,
+    specifier: &str,
+    modules: &'a BTreeMap<String, JsonValue>,
+    cache: &CanonicalCache,
+) -> Option<&'a String>
 {
     let base = Path::new(importer).parent()?.join(specifier);
     let mut candidates = vec![base.clone()];
@@ -443,9 +455,17 @@ fn resolve_import_path<'a>(importer: &str, specifier: &str, modules: &'a BTreeMa
         candidates.extend([base.with_extension("ts"), base.with_extension("tsx"), base.join("index.ts")]);
     }
     for candidate in candidates {
-        let Ok(canonical) = candidate.canonicalize() else { continue };
-        let key = canonical.to_string_lossy();
-        if let Some((path, _)) = modules.get_key_value(key.as_ref()) {
+        let key = cache
+            .borrow_mut()
+            .entry(candidate)
+            .or_insert_with_key(|candidate| {
+                candidate
+                    .canonicalize()
+                    .ok()
+                    .map(|canonical| canonical.to_string_lossy().into_owned())
+            })
+            .clone();
+        if let Some((path, _)) = key.and_then(|key| modules.get_key_value(&key)) {
             return Some(path);
         }
     }
@@ -725,6 +745,7 @@ pub(crate) fn parse_function_ast(
 ) -> Result<Vec<Function>, ConvexTypeGeneratorError>
 {
     let mut convex_functions = Vec::new();
+    let canonical_cache = CanonicalCache::default();
 
     for (source_path, ast) in &ast_map {
         let path = Path::new(&source_path);
@@ -754,7 +775,7 @@ pub(crate) fn parse_function_ast(
                 details: "Missing body array".to_string(),
             })?;
 
-        let input = ValidatorSource::new(source_path, body, Some(&ast_map));
+        let input = ValidatorSource::with_cache(source_path, body, Some(&ast_map), &canonical_cache);
         let builders = function_builder_bindings(body);
         for node in body {
             // Look for export declarations
@@ -1379,6 +1400,36 @@ mod oxc_ir_tests
         assert_eq!(absent.args, Declared::Unknown);
         assert_eq!(absent.returns, Declared::Unknown);
         assert_eq!(unresolved.returns, Declared::Unknown);
+    }
+
+    #[test]
+    fn imported_validator_errors_name_the_imported_file()
+    {
+        let dir = tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let shared_path = root.join("shared.ts");
+        let module_path = root.join("api.ts");
+        let shared_source = "export const broken = v.notAValidator();\n";
+        fs::write(&shared_path, shared_source).unwrap();
+        fs::write(
+            &module_path,
+            r#"
+                import { query } from "./_generated/server";
+                import { broken } from "./shared";
+                export const get = query({ args: { broken }, returns: v.null() });
+            "#,
+        )
+        .unwrap();
+
+        let asts = create_function_asts(vec![module_path]).unwrap();
+        let err = parse_function_ast(asts, Some(&root)).unwrap_err();
+        let start = shared_source.find("v.notAValidator()").unwrap();
+        let end = start + "v.notAValidator()".len();
+        let expected = format!("{} bytes {start}..{end}", shared_path.display());
+        assert!(
+            matches!(&err, crate::error::ConvexTypeGeneratorError::InvalidSchema { context, .. } if *context == expected),
+            "expected context {expected:?}, got {err:?}"
+        );
     }
 }
 

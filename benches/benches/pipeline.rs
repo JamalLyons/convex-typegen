@@ -1,6 +1,6 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::hint::black_box;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use convex_typegen::bench_support;
@@ -11,10 +11,14 @@ use xtask::project::{self, TIERS};
 
 struct CountingAllocator;
 
+// Counting is enabled only inside `measure`. Criterion's timed samples then run with a single
+// uncontended load per allocation, so shared counters do not serialize parallel stages.
+static COUNTING: AtomicBool = AtomicBool::new(false);
 static ALLOCATIONS: AtomicU64 = AtomicU64::new(0);
 static ALLOCATED_BYTES: AtomicU64 = AtomicU64::new(0);
-static LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
-static PEAK_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+// Live bytes relative to the start of the current measurement; frees of earlier memory go negative.
+static LIVE_BYTES: AtomicI64 = AtomicI64::new(0);
+static PEAK_LIVE_BYTES: AtomicI64 = AtomicI64::new(0);
 
 #[global_allocator]
 static ALLOCATOR: CountingAllocator = CountingAllocator;
@@ -44,7 +48,9 @@ unsafe impl GlobalAlloc for CountingAllocator
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout)
     {
-        LIVE_BYTES.fetch_sub(layout.size() as u64, Ordering::Relaxed);
+        if COUNTING.load(Ordering::Relaxed) {
+            LIVE_BYTES.fetch_sub(layout.size() as i64, Ordering::Relaxed);
+        }
         // SAFETY: The caller provides the pointer and layout paired with its allocation.
         unsafe { System.dealloc(pointer, layout) };
     }
@@ -53,14 +59,10 @@ unsafe impl GlobalAlloc for CountingAllocator
     {
         // SAFETY: The caller provides the pointer and layout paired with its allocation.
         let replacement = unsafe { System.realloc(pointer, layout, new_size) };
-        if !replacement.is_null() {
+        if !replacement.is_null() && COUNTING.load(Ordering::Relaxed) {
             ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
             ALLOCATED_BYTES.fetch_add(new_size as u64, Ordering::Relaxed);
-            if new_size >= layout.size() {
-                update_live_bytes((new_size - layout.size()) as u64, true);
-            } else {
-                LIVE_BYTES.fetch_sub((layout.size() - new_size) as u64, Ordering::Relaxed);
-            }
+            update_live_bytes(new_size as i64 - layout.size() as i64);
         }
         replacement
     }
@@ -68,25 +70,18 @@ unsafe impl GlobalAlloc for CountingAllocator
 
 fn record_allocation(bytes: usize)
 {
+    if !COUNTING.load(Ordering::Relaxed) {
+        return;
+    }
     ALLOCATIONS.fetch_add(1, Ordering::Relaxed);
     ALLOCATED_BYTES.fetch_add(bytes as u64, Ordering::Relaxed);
-    update_live_bytes(bytes as u64, true);
+    update_live_bytes(bytes as i64);
 }
 
-fn update_live_bytes(bytes: u64, allocation: bool)
+fn update_live_bytes(delta: i64)
 {
-    let live = if allocation {
-        LIVE_BYTES.fetch_add(bytes, Ordering::Relaxed).saturating_add(bytes)
-    } else {
-        LIVE_BYTES.fetch_sub(bytes, Ordering::Relaxed).saturating_sub(bytes)
-    };
-    let mut peak = PEAK_LIVE_BYTES.load(Ordering::Relaxed);
-    while live > peak {
-        match PEAK_LIVE_BYTES.compare_exchange_weak(peak, live, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => break,
-            Err(observed) => peak = observed,
-        }
-    }
+    let live = LIVE_BYTES.fetch_add(delta, Ordering::Relaxed) + delta;
+    PEAK_LIVE_BYTES.fetch_max(live, Ordering::Relaxed);
 }
 
 struct Fixture
@@ -115,16 +110,18 @@ fn fixed_or_random_seed() -> u64
 
 fn measure<T>(seed: u64, tier: &str, stage: &str, operation: impl FnOnce() -> T) -> T
 {
-    let live_before = LIVE_BYTES.load(Ordering::Relaxed);
-    let allocations_before = ALLOCATIONS.load(Ordering::Relaxed);
-    let allocated_bytes_before = ALLOCATED_BYTES.load(Ordering::Relaxed);
-    PEAK_LIVE_BYTES.store(live_before, Ordering::Relaxed);
+    LIVE_BYTES.store(0, Ordering::Relaxed);
+    PEAK_LIVE_BYTES.store(0, Ordering::Relaxed);
+    ALLOCATIONS.store(0, Ordering::Relaxed);
+    ALLOCATED_BYTES.store(0, Ordering::Relaxed);
+    COUNTING.store(true, Ordering::SeqCst);
     let start = Instant::now();
     let output = operation();
     let elapsed_ns = start.elapsed().as_nanos();
-    let peak_delta = PEAK_LIVE_BYTES.load(Ordering::Relaxed).saturating_sub(live_before);
-    let allocation_count = ALLOCATIONS.load(Ordering::Relaxed).saturating_sub(allocations_before);
-    let allocated_bytes = ALLOCATED_BYTES.load(Ordering::Relaxed).saturating_sub(allocated_bytes_before);
+    COUNTING.store(false, Ordering::SeqCst);
+    let peak_delta = PEAK_LIVE_BYTES.load(Ordering::Relaxed).max(0);
+    let allocation_count = ALLOCATIONS.load(Ordering::Relaxed);
+    let allocated_bytes = ALLOCATED_BYTES.load(Ordering::Relaxed);
     println!(
         "STAGE_METRIC seed={seed} tier={tier} stage={stage} wall_ns={elapsed_ns} peak_extra_bytes={peak_delta} \
          allocation_count={allocation_count} allocated_bytes={allocated_bytes}"

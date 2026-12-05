@@ -391,6 +391,7 @@ dependencies = [
  "convex-typegen-runtime",
  "insta",
  "oxc",
+ "rayon",
  "serde",
  "serde_json",
  "tempfile",

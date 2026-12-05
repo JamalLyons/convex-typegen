@@ -14,6 +14,13 @@ All notable changes to this project will be documented in this file.
   unchanged, and so is the error for a project with one failing file. When several files fail,
   the reported error may now be a different one of them. Numbers are in [docs/performance.md](docs/performance.md). (#66, #90)
 
+### Added
+
+- CI benchmark regression guard. Every pull request and push to `master` builds the base and head
+  commits on the same runner. It runs a fixed-seed 1,000-file project interleaved, and fails when
+  the median end-to-end time regresses by more than 15%. See
+  [docs/performance.md](docs/performance.md#ci-regression-guard-65). (#65)
+
 ## [1.1.0] - 2026-11-08
 
 ### Changed

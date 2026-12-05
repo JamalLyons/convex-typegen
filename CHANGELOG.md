@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [1.1.1] - 2026-12-05
+
 ### Changed
 
 - Generation is much faster on large projects. With the seed-`630063` benchmark projects,
